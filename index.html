@@ -54,9 +54,6 @@
       <button class="icon-btn" id="board-btn" type="button" aria-label="Departure board" title="Departure board (Tab)">
         <span aria-hidden="true">🚉</span>
       </button>
-      <button class="icon-btn" id="mute" type="button" aria-label="Toggle sound" title="Toggle sound">
-        <span id="mute-icon">🔊</span>
-      </button>
     </header>
 
     <main class="stage" id="stage">
@@ -83,16 +80,30 @@
         <section class="screen" id="screen-menu">
           <h1>Rail&nbsp;Rush</h1>
           <p class="tagline">Line Simulator — follow the stopping train ahead, obey the block signals, and keep to the timetable.</p>
-          <button class="btn" type="button" data-action="start">Take the controls</button>
+          <div class="modes">
+            <button class="mode-card" type="button" data-mode="day">
+              <b>Day driving</b>
+              <span>Drive the branch line to the timetable</span>
+            </button>
+            <button class="mode-card" type="button" data-mode="night">
+              <b>Night driving</b>
+              <span>The same line after dark, on headlights</span>
+            </button>
+            <button class="mode-card" type="button" data-mode="traffic">
+              <b>Traffic</b>
+              <span>Watch four trains work the line</span>
+            </button>
+          </div>
           <div class="keys">
-            <div><kbd>W</kbd> / <kbd>↑</kbd> throttle</div>
-            <div><kbd>S</kbd> / <kbd>↓</kbd> brake</div>
+            <div><kbd>W</kbd> / <kbd>↑</kbd> power notch up</div>
+            <div><kbd>S</kbd> / <kbd>↓</kbd> brake notch up</div>
+            <div><kbd>X</kbd> coast (both to zero)</div>
             <div><kbd>Space</kbd> emergency brake</div>
             <div><kbd>E</kbd> doors</div>
-            <div><kbd>P</kbd> pause</div>
             <div><kbd>Tab</kbd> departure board</div>
+            <div><kbd>P</kbd> pause</div>
           </div>
-          <p class="hint">Stop with the cab at the white marker, then open the doors to work the platform. The starter signal stays red until you close them — and while the train ahead still occupies the block. Arriving late costs 5 points a second.</p>
+          <p class="hint">The handles hold their notch. 180 tonnes takes a long way to stop and the air brake releases slowly — brake early. Stop with the cab at the white marker, then open the doors. The starter signal stays red until you close them, and while the train ahead still occupies the block.</p>
 
           <div class="upgrades">
             <div class="up-head">
@@ -137,8 +148,8 @@
     </main>
 
     <footer class="controls">
-      <button class="pad pad-brake" type="button" data-hold="brake">BRAKE</button>
-      <button class="pad pad-throttle" type="button" data-hold="throttle">THROTTLE</button>
+      <button class="pad pad-brake" type="button" data-hold="brakeUp">BRAKE</button>
+      <button class="pad pad-throttle" type="button" data-hold="powerUp">POWER</button>
       <button class="pad pad-door" type="button" data-action="doors">DOORS</button>
     </footer>
   </div>
