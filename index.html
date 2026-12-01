@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Rail Rush — a train game</title>
+<meta name="description" content="Rail Rush is a fast, free browser train game. Switch tracks, haul cargo, and don't derail." />
+<meta name="theme-color" content="#070b12" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚂</text></svg>" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">🚂</span>
+        <span class="brand-name">Rail&nbsp;Rush</span>
+      </div>
+      <div class="hud" role="status" aria-live="off">
+        <div class="hud-item">
+          <span class="label">Score</span>
+          <span class="value" id="score">0</span>
+        </div>
+        <div class="hud-item">
+          <span class="label">Best</span>
+          <span class="value" id="best">0</span>
+        </div>
+        <div class="hud-item">
+          <span class="label">Speed</span>
+          <span class="value" id="speed">0</span>
+        </div>
+      </div>
+      <button class="icon-btn" id="mute" type="button" aria-label="Toggle sound" title="Toggle sound">
+        <span id="mute-icon">🔊</span>
+      </button>
+    </header>
+
+    <main class="stage" id="stage">
+      <canvas id="game" width="480" height="720" aria-label="Rail Rush game board"></canvas>
+
+      <div class="overlay" id="overlay">
+        <section class="screen" id="screen-menu">
+          <h1>Rail&nbsp;Rush</h1>
+          <p class="tagline">Switch tracks. Haul cargo. Don't derail.</p>
+          <button class="btn" type="button" data-action="start">Start run</button>
+          <p class="hint">
+            <kbd>←</kbd> <kbd>→</kbd> or <kbd>A</kbd> <kbd>D</kbd> to switch tracks &middot;
+            <kbd>Space</kbd> to start &middot; swipe on mobile
+          </p>
+        </section>
+
+        <section class="screen" id="screen-over" hidden>
+          <h2>Derailed</h2>
+          <div class="result">
+            <div class="result-item">
+              <span class="result-label">Score</span>
+              <span class="result-value" id="final-score">0</span>
+            </div>
+            <div class="result-item">
+              <span class="result-label">Cargo</span>
+              <span class="result-value" id="final-cargo">0</span>
+            </div>
+            <div class="result-item">
+              <span class="result-label">Best</span>
+              <span class="result-value" id="final-best">0</span>
+            </div>
+          </div>
+          <p class="newbest" id="new-best" hidden>New personal best!</p>
+          <button class="btn" type="button" data-action="start">Run again</button>
+          <p class="hint"><kbd>Space</kbd> to retry</p>
+        </section>
+
+        <section class="screen" id="screen-pause" hidden>
+          <h2>Paused</h2>
+          <button class="btn" type="button" data-action="resume">Resume</button>
+          <p class="hint"><kbd>Esc</kbd> or <kbd>P</kbd> to resume</p>
+        </section>
+      </div>
+    </main>
+
+    <footer class="controls">
+      <button class="pad" type="button" data-move="-1" aria-label="Switch track left">◀</button>
+      <button class="pad pad-mid" type="button" data-action="pause" aria-label="Pause">❚❚</button>
+      <button class="pad" type="button" data-move="1" aria-label="Switch track right">▶</button>
+    </footer>
+  </div>
+
+  <script src="game.js"></script>
+</body>
+</html>
