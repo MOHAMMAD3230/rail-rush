@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>Rail Rush — a train game</title>
-<meta name="description" content="Rail Rush is a fast, free browser train game. Switch tracks, haul cargo, and don't derail." />
+<title>Rail Rush — Line Simulator</title>
+<meta name="description" content="A browser train driving simulator: throttle and brake physics, block signalling, station stops with boarding and alighting passengers." />
 <meta name="theme-color" content="#070b12" />
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚂</text></svg>" />
 <link rel="stylesheet" href="styles.css" />
@@ -15,73 +15,131 @@
       <div class="brand">
         <span class="logo" aria-hidden="true">🚂</span>
         <span class="brand-name">Rail&nbsp;Rush</span>
+        <span class="brand-sub">Line Simulator</span>
       </div>
-      <div class="hud" role="status" aria-live="off">
+
+      <span class="hud-warn" id="hud-warn" hidden>⚠ Reduce speed</span>
+
+      <div class="hud">
+        <div class="hud-item hud-speed">
+          <span class="label">Speed</span>
+          <span class="value"><span id="speed">0</span><em>km/h</em></span>
+        </div>
+        <div class="hud-item">
+          <span class="label">Signal</span>
+          <span class="value"><i class="lamp" id="signal-lamp"></i><span class="small" id="signal-text">—</span></span>
+        </div>
+        <div class="hud-item hud-wide">
+          <span class="label">Next stop</span>
+          <span class="value"><span class="small" id="next-stop">—</span></span>
+        </div>
+        <div class="hud-item">
+          <span class="label">Schedule</span>
+          <span class="value"><span class="small" id="schedule">—</span></span>
+        </div>
+        <div class="hud-item">
+          <span class="label">Limit</span>
+          <span class="value"><span id="limit">—</span><em>km/h</em></span>
+        </div>
+        <div class="hud-item">
+          <span class="label">Aboard</span>
+          <span class="value"><span id="aboard">0</span><em>/60</em></span>
+        </div>
         <div class="hud-item">
           <span class="label">Score</span>
           <span class="value" id="score">0</span>
         </div>
-        <div class="hud-item">
-          <span class="label">Best</span>
-          <span class="value" id="best">0</span>
-        </div>
-        <div class="hud-item">
-          <span class="label">Speed</span>
-          <span class="value" id="speed">0</span>
-        </div>
       </div>
+
+      <button class="icon-btn" id="board-btn" type="button" aria-label="Departure board" title="Departure board (Tab)">
+        <span aria-hidden="true">🚉</span>
+      </button>
       <button class="icon-btn" id="mute" type="button" aria-label="Toggle sound" title="Toggle sound">
         <span id="mute-icon">🔊</span>
       </button>
     </header>
 
     <main class="stage" id="stage">
-      <canvas id="game" width="480" height="720" aria-label="Rail Rush game board"></canvas>
+      <canvas id="game" width="960" height="540" aria-label="Train driving simulator view"></canvas>
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+      <button class="station-btn" id="station-btn" type="button" hidden>Open doors</button>
+
+      <aside class="board" id="board" hidden aria-label="Departure board">
+        <div class="board-head">
+          <span class="board-title">Departures</span>
+          <span class="board-doors" id="board-doors">Doors closed</span>
+          <span class="board-clock" id="board-clock">00:00</span>
+          <button class="board-close" id="board-close" type="button" aria-label="Close board">×</button>
+        </div>
+        <div class="board-cols">
+          <span>Station</span><span>Sched</span><span>Actual</span><span>Status</span>
+        </div>
+        <div class="board-rows" id="board-rows"></div>
+        <div class="board-foot" id="board-foot"></div>
+      </aside>
 
       <div class="overlay" id="overlay">
         <section class="screen" id="screen-menu">
           <h1>Rail&nbsp;Rush</h1>
-          <p class="tagline">Switch tracks. Haul cargo. Don't derail.</p>
-          <button class="btn" type="button" data-action="start">Start run</button>
-          <p class="hint">
-            <kbd>←</kbd> <kbd>→</kbd> or <kbd>A</kbd> <kbd>D</kbd> to switch tracks &middot;
-            <kbd>Space</kbd> to start &middot; swipe on mobile
-          </p>
+          <p class="tagline">Line Simulator — follow the stopping train ahead, obey the block signals, and keep to the timetable.</p>
+          <button class="btn" type="button" data-action="start">Take the controls</button>
+          <div class="keys">
+            <div><kbd>W</kbd> / <kbd>↑</kbd> throttle</div>
+            <div><kbd>S</kbd> / <kbd>↓</kbd> brake</div>
+            <div><kbd>Space</kbd> emergency brake</div>
+            <div><kbd>E</kbd> doors</div>
+            <div><kbd>P</kbd> pause</div>
+            <div><kbd>Tab</kbd> departure board</div>
+          </div>
+          <p class="hint">Stop with the cab at the white marker, then open the doors to work the platform. The starter signal stays red until you close them — and while the train ahead still occupies the block. Arriving late costs 5 points a second.</p>
+
+          <div class="upgrades">
+            <div class="up-head">
+              <span>Depot upgrades</span>
+              <span class="wallet">Points <b id="wallet">0</b></span>
+            </div>
+            <div class="up-list" id="up-list"></div>
+          </div>
         </section>
 
-        <section class="screen" id="screen-over" hidden>
-          <h2>Derailed</h2>
+        <section class="screen" id="screen-pause" hidden>
+          <h2>Paused</h2>
+          <button class="btn" type="button" data-action="resume">Resume</button>
+          <p class="hint"><kbd>P</kbd> or <kbd>Esc</kbd> to resume</p>
+        </section>
+
+        <section class="screen" id="screen-complete" hidden>
+          <h2 id="complete-title">Run complete</h2>
           <div class="result">
             <div class="result-item">
               <span class="result-label">Score</span>
               <span class="result-value" id="final-score">0</span>
             </div>
             <div class="result-item">
-              <span class="result-label">Cargo</span>
-              <span class="result-value" id="final-cargo">0</span>
+              <span class="result-label">Delivered</span>
+              <span class="result-value" id="final-delivered">0</span>
             </div>
             <div class="result-item">
-              <span class="result-label">Best</span>
-              <span class="result-value" id="final-best">0</span>
+              <span class="result-label">Incidents</span>
+              <span class="result-value" id="final-incidents">0</span>
+            </div>
+            <div class="result-item">
+              <span class="result-label">Late</span>
+              <span class="result-value" id="final-late">0s</span>
             </div>
           </div>
           <p class="newbest" id="new-best" hidden>New personal best!</p>
-          <button class="btn" type="button" data-action="start">Run again</button>
-          <p class="hint"><kbd>Space</kbd> to retry</p>
-        </section>
-
-        <section class="screen" id="screen-pause" hidden>
-          <h2>Paused</h2>
-          <button class="btn" type="button" data-action="resume">Resume</button>
-          <p class="hint"><kbd>Esc</kbd> or <kbd>P</kbd> to resume</p>
+          <div class="breakdown" id="breakdown"></div>
+          <button class="btn" type="button" data-action="start">Drive again</button>
         </section>
       </div>
     </main>
 
     <footer class="controls">
-      <button class="pad" type="button" data-move="-1" aria-label="Switch track left">◀</button>
-      <button class="pad pad-mid" type="button" data-action="pause" aria-label="Pause">❚❚</button>
-      <button class="pad" type="button" data-move="1" aria-label="Switch track right">▶</button>
+      <button class="pad pad-brake" type="button" data-hold="brake">BRAKE</button>
+      <button class="pad pad-throttle" type="button" data-hold="throttle">THROTTLE</button>
+      <button class="pad pad-door" type="button" data-action="doors">DOORS</button>
     </footer>
   </div>
 
