@@ -1,7 +1,8 @@
 /* Rail Rush — Line Simulator
-   A small train driving simulation: throttle/brake physics, block signalling with a
-   second train on the line, a timetable with late-running penalties, station duties
-   with boarding and alighting passengers, and synthesized birdsong. */
+   A train driving simulation with realistic traction and braking: mass, a
+   tractive-effort curve, Davis resistance, notched power/brake handles and
+   air-brake pipe lag. Block signalling with a second train, a timetable with
+   late-running penalties, and station duties with boarding and alighting. */
 (() => {
   'use strict';
 
@@ -13,7 +14,7 @@
   const W = 960;
   const H = 540;
 
-  const PPM = 4.0;            // pixels per metre
+  const PPM = 2.8;            // pixels per metre
   const RAIL_Y = 404;         // y of the rail head
   const FRONT_X = 170;        // screen x of the train's front
   const TRAIN_LEN = 58;       // metres: loco + 2 carriages
@@ -21,9 +22,26 @@
   const CAR_LEN = 20;
   const CAPACITY = 60;
 
-  const MAX_ACCEL = 1.05;     // m/s^2
-  const MAX_BRAKE = 2.6;      // m/s^2
-  const VMAX = 33;            // m/s (~119 km/h)
+  /* --- traction and braking --- */
+
+  const MASS = 180000;        // kg (180 tonnes)
+  const TE_MAX = 130000;      // N, tractive effort at low speed
+  const POWER = 1800000;      // W, constant power above base speed
+  const BRAKE_DECEL = 1.6;    // m/s^2 at full service brake
+  const LINE_SPEED = 33;      // m/s (~119 km/h) booked line speed
+  const VMAX = 42;            // m/s hard ceiling, reachable running away downhill
+  const GRAVITY = 9.81;
+  const VSCALE = 2.2;         // vertical exaggeration of the drawn gradient
+  const NOTCHES = 8;          // power and brake handle positions
+
+  // Davis resistance: A + Bv + Cv^2
+  const RES_A = 2200;
+  const RES_B = 26;
+  const RES_C = 7.5;
+
+  // air brake pipe: applies quickly, releases slowly
+  const PIPE_APPLY = 1 / 1.1;
+  const PIPE_RELEASE = 1 / 3.6;
 
   const PLATFORM_LEN = 120;   // metres
   const STOP_OFFSET = 30;     // stop marker, metres into the platform
@@ -34,8 +52,8 @@
   const STATION_GAP = 900;
   const RUN_END_PAD = 420;
 
-  const SCHED_BASE = 42;      // scheduled arrival at the first station, seconds
-  const SCHED_STEP = 48;      // and every station after that
+  const SCHED_BASE = 70;      // scheduled arrival at the first station, seconds
+  const SCHED_STEP = 68;      // and every station after that
   const LATE_GRACE = 2;       // seconds late before penalties start
   const LATE_RATE = 5;        // points per second late
   const LATE_CAP = 100;       // maximum penalty per station
@@ -69,8 +87,6 @@
     finalLate: document.getElementById('final-late'),
     newBest: document.getElementById('new-best'),
     toast: document.getElementById('toast'),
-    mute: document.getElementById('mute'),
-    muteIcon: document.getElementById('mute-icon'),
     stage: document.getElementById('stage'),
     board: document.getElementById('board'),
     boardBtn: document.getElementById('board-btn'),
@@ -91,7 +107,7 @@
 
   const UPGRADES = [
     { id: 'brakes', name: 'Brakes', desc: '+12% braking force', max: 3, cost: [250, 500, 900] },
-    { id: 'traction', name: 'Traction', desc: '+10% acceleration', max: 3, cost: [250, 500, 900] },
+    { id: 'traction', name: 'Traction', desc: '+10% tractive effort', max: 3, cost: [250, 500, 900] },
     { id: 'cab', name: 'Cab signalling', desc: 'Warns of speed restrictions ahead', max: 1, cost: [400] },
   ];
 
@@ -99,12 +115,12 @@
   let owned = {};
   try { owned = JSON.parse(localStorage.getItem('railrush.upgrades') || '{}') || {}; } catch (_) { owned = {}; }
 
-  let effAccel = MAX_ACCEL;
-  let effBrake = MAX_BRAKE;
+  let effTE = TE_MAX;
+  let effBrake = BRAKE_DECEL;
 
   function applyUpgrades() {
-    effAccel = MAX_ACCEL * (1 + 0.10 * (owned.traction || 0));
-    effBrake = MAX_BRAKE * (1 + 0.12 * (owned.brakes || 0));
+    effTE = TE_MAX * (1 + 0.10 * (owned.traction || 0));
+    effBrake = BRAKE_DECEL * (1 + 0.12 * (owned.brakes || 0));
   }
 
   function saveProgress() {
@@ -143,7 +159,6 @@
     saveProgress();
     applyUpgrades();
     renderUpgrades();
-    tone(880, 0.1, 'triangle', 0.05, 0);
     toast(u.name + ' upgraded', 'good');
   }
 
@@ -166,152 +181,6 @@
 
   window.addEventListener('resize', resize);
   window.addEventListener('orientationchange', () => setTimeout(resize, 120));
-
-  /* ---------------- audio ---------------- */
-
-  let ac = null;
-  let noiseBuf = null;
-  let muted = localStorage.getItem('railrush.muted') === '1';
-
-  function ensureAudio() {
-    if (ac) return ac;
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    try { ac = new AC(); } catch (_) { return null; }
-    return ac;
-  }
-
-  function syncMuteIcon() {
-    el.muteIcon.textContent = muted ? '🔇' : '🔊';
-    el.mute.setAttribute('aria-pressed', String(muted));
-  }
-
-  function tone(freq, dur, type, gain, delay, glideTo) {
-    if (muted) return;
-    const a = ensureAudio();
-    if (!a) return;
-    try {
-      if (a.state === 'suspended') a.resume();
-      const t0 = a.currentTime + (delay || 0);
-      const osc = a.createOscillator();
-      const amp = a.createGain();
-      osc.type = type || 'sine';
-      osc.frequency.setValueAtTime(freq, t0);
-      if (glideTo) osc.frequency.exponentialRampToValueAtTime(glideTo, t0 + dur);
-      amp.gain.setValueAtTime(0.0001, t0);
-      amp.gain.exponentialRampToValueAtTime(Math.max(0.0002, gain), t0 + 0.014);
-      amp.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-      osc.connect(amp);
-      amp.connect(a.destination);
-      osc.start(t0);
-      osc.stop(t0 + dur + 0.04);
-    } catch (_) { /* ignore */ }
-  }
-
-  function getNoise() {
-    const a = ensureAudio();
-    if (!a) return null;
-    if (noiseBuf) return noiseBuf;
-    const len = Math.floor(a.sampleRate * 0.09);
-    noiseBuf = a.createBuffer(1, len, a.sampleRate);
-    const d = noiseBuf.getChannelData(0);
-    for (let i = 0; i < len; i++) {
-      const k = 1 - i / len;
-      d[i] = (Math.random() * 2 - 1) * k * k * k;
-    }
-    return noiseBuf;
-  }
-
-  function clack(gain) {
-    if (muted) return;
-    const a = ensureAudio();
-    const buf = getNoise();
-    if (!a || !buf) return;
-    try {
-      if (a.state === 'suspended') a.resume();
-      const t0 = a.currentTime;
-      const bp = a.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.value = 1400 + Math.random() * 500;
-      bp.Q.value = 1.2;
-
-      const src = a.createBufferSource();
-      src.buffer = buf;
-      const amp = a.createGain();
-      amp.gain.value = gain || 0.05;
-      src.connect(bp); bp.connect(amp); amp.connect(a.destination);
-      src.start(t0);
-
-      const src2 = a.createBufferSource();
-      src2.buffer = buf;
-      const amp2 = a.createGain();
-      amp2.gain.value = (gain || 0.05) * 0.7;
-      src2.connect(bp); bp.connect(amp2); amp2.connect(a.destination);
-      src2.start(t0 + 0.085);
-    } catch (_) { /* ignore */ }
-  }
-
-  function birdCall() {
-    if (muted) return;
-    const base = 1900 + Math.random() * 1500;
-    const notes = 2 + Math.floor(Math.random() * 3);
-    for (let i = 0; i < notes; i++) {
-      const f = base * (0.9 + Math.random() * 0.25);
-      tone(f, 0.05 + Math.random() * 0.035, 'sine', 0.016,
-        i * (0.07 + Math.random() * 0.035), f * (1.12 + Math.random() * 0.3));
-    }
-  }
-
-  function chime() {
-    tone(880, 0.16, 'sine', 0.045, 0);
-    tone(660, 0.22, 'sine', 0.04, 0.16);
-  }
-
-  function horn() {
-    tone(311, 0.5, 'sawtooth', 0.03, 0);
-    tone(415, 0.5, 'sawtooth', 0.022, 0);
-  }
-
-  // spoken platform announcements, if the browser can speak
-  function announce(text) {
-    if (muted || !('speechSynthesis' in window)) return;
-    try {
-      window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      u.rate = 0.95;
-      u.pitch = 0.95;
-      u.volume = 0.5;
-      setTimeout(() => {
-        try { window.speechSynthesis.speak(u); } catch (_) { /* ignore */ }
-      }, 70);
-    } catch (_) { /* speech is optional */ }
-  }
-
-  // the two-tone door warning
-  function doorWarning() {
-    tone(988, 0.18, 'sine', 0.05, 0);
-    tone(740, 0.32, 'sine', 0.045, 0.2);
-  }
-
-  function mindTheGap() {
-    if (muted) return;
-    doorWarning();
-    announce('Mind the gap');
-    toast('Mind the gap', 'info');
-  }
-
-  // the guard's whistle: two short rising blasts
-  function whistle() {
-    if (muted) return;
-    tone(1520, 0.13, 'triangle', 0.055, 0, 1780);
-    tone(1520, 0.13, 'triangle', 0.055, 0.2, 1780);
-  }
-
-  // a soft tick while a works warning is live
-  function tick(urgent) {
-    if (muted) return;
-    tone(urgent ? 1320 : 880, 0.045, 'square', urgent ? 0.022 : 0.014, 0);
-  }
 
   /* ---------------- day / night palette ---------------- */
 
@@ -438,24 +307,25 @@
     lateTotal: 0,
     time: 0,
     cycleT: 0.18,
-    birdTimer: 2,
-    clackTimer: 1,
     toastT: 0,
-    limit: VMAX,
+    limit: LINE_SPEED,
     overspeedT: 0,
     overspeedWarned: false,
     overspeeding: false,
     endReason: 'complete',
+    variant: 'day',          // day | night | traffic
+    camPos: 0,
     best: Number(localStorage.getItem(BEST_KEY) || 0) || 0,
   };
 
   const train = {
     pos: 0,
     v: 0,
-    throttle: 0,
-    brake: 0,
+    powerNotch: 0,      // 0..8
+    brakeNotch: 0,      // 0..8
+    brakePipe: 0,       // 0..1, lags behind the handle
     doorsOpen: false,
-    doorPos: 0,          // 0 = shut, 1 = fully open
+    doorPos: 0,         // 0 = shut, 1 = fully open
     aboard: [],
   };
 
@@ -468,6 +338,99 @@
     doorPos: 0,
     active: true,
   };
+
+  /* ---------------- traffic simulation ---------------- */
+
+  const traffic = { trains: [], focus: 0 };
+
+  function initTraffic() {
+    traffic.trains = [];
+    for (let i = 0; i < 4; i++) {
+      traffic.trains.push({
+        pos: 140 + i * 640,
+        v: 0,
+        targetIdx: 0,
+        state: 'run',
+        dwellT: 0,
+        doorPos: 0,
+        livery: i % 2 === 0 ? LIVERY_PLAYER : LIVERY_AI,
+        name: 'Train ' + (i + 1),
+      });
+    }
+    traffic.focus = 0;
+  }
+
+  function nextSignalFor(pos) {
+    for (let i = 0; i < signals.length; i++) {
+      if (signals[i].pos > pos) return signals[i];
+    }
+    return null;
+  }
+
+  // every train occupies the blocks it sits in, so the signals queue them up
+  function updateTrafficSignals() {
+    const n = signals.length;
+    const red = new Array(n);
+
+    for (let i = 0; i < n; i++) {
+      const from = signals[i].pos;
+      const to = i + 1 < n ? signals[i + 1].pos : Infinity;
+      let occ = false;
+      for (let k = 0; k < traffic.trains.length; k++) {
+        const t = traffic.trains[k];
+        if (t.pos > from && t.pos - TRAIN_LEN < to) { occ = true; break; }
+      }
+      red[i] = occ;
+    }
+
+    let nextRed = false;
+    for (let i = n - 1; i >= 0; i--) {
+      if (red[i]) signals[i].state = 'red';
+      else signals[i].state = nextRed ? 'yellow' : 'green';
+      nextRed = signals[i].state === 'red';
+    }
+  }
+
+  function updateTraffic(dt) {
+    updateTrafficSignals();
+
+    for (let i = 0; i < traffic.trains.length; i++) {
+      const t = traffic.trains[i];
+
+      const doorTarget = t.state === 'dwell' ? 1 : 0;
+      t.doorPos += clamp(doorTarget - t.doorPos, -dt / 0.9, dt / 0.9);
+
+      if (t.state === 'dwell') {
+        t.v = 0;
+        t.dwellT -= dt;
+        if (t.dwellT <= 0) { t.targetIdx += 1; t.state = 'run'; }
+        continue;
+      }
+
+      const st = stations[t.targetIdx];
+      let stopAt = Infinity;
+      if (st) stopAt = st.pos + STOP_OFFSET;
+
+      const sig = nextSignalFor(t.pos);
+      if (sig && sig.state === 'red' && sig.pos - 14 < stopAt) stopAt = sig.pos - 14;
+
+      const remaining = stopAt - t.pos;
+      if (remaining <= 1.5) {
+        t.v = 0;
+        if (st && Math.abs(t.pos - (st.pos + STOP_OFFSET)) < 4) {
+          t.state = 'dwell';
+          t.dwellT = 5;
+        }
+        continue;
+      }
+
+      const brakeDist = (t.v * t.v) / (2 * 1.8) + 6;
+      if (remaining < brakeDist) t.v = Math.max(0, t.v - 1.8 * dt);
+      else t.v = Math.min(18, t.v + 1.1 * dt);
+
+      t.pos += t.v * dt;
+    }
+  }
 
   let stations = buildRoute();
   let possessions = buildPossessions(stations);
@@ -482,8 +445,9 @@
     figures = [];
     train.pos = 0;
     train.v = 0;
-    train.throttle = 0;
-    train.brake = 0;
+    train.powerNotch = 0;
+    train.brakeNotch = 0;
+    train.brakePipe = 0;
     train.doorsOpen = false;
     train.doorPos = 0;
     train.aboard = new Array(stations.length).fill(0);
@@ -501,8 +465,6 @@
     state.incidents = 0;
     state.lateTotal = 0;
     state.time = 0;
-    state.birdTimer = 2;
-    state.clackTimer = 1;
     state.endReason = 'complete';
 
     birds = [];
@@ -516,7 +478,7 @@
   const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
   function worldToScreen(m) {
-    return (m - train.pos) * PPM + FRONT_X;
+    return (m - state.camPos) * PPM + FRONT_X;
   }
 
   function totalAboard() {
@@ -554,6 +516,24 @@
     ctx.arcTo(x, y + h, x, y, rr);
     ctx.arcTo(x, y, x + w, y, rr);
     ctx.closePath();
+  }
+
+  /* ---------------- traction model ---------------- */
+
+  // Constant tractive effort below base speed, constant power above it.
+  function tractiveEffort(v) {
+    if (v < 0.5) return effTE;
+    return Math.min(effTE, POWER / v);
+  }
+
+  // Davis equation: rolling, flange and aerodynamic resistance.
+  function resistance(v) {
+    return RES_A + RES_B * v + RES_C * v * v;
+  }
+
+  // Route profile in rise/run. Positive is uphill, negative runs away downhill.
+  function gradientAt(m) {
+    return (Math.sin(m / 900) * 14 + Math.sin(m / 380 + 2.1) * 6) / 1000;
   }
 
   /* ---------------- departure board ---------------- */
@@ -651,14 +631,13 @@
   let stationBtnLabel = '';
   let warnLabel = '';
   let warnKind = '';
-  let tickT = 0;
 
   // mirrors the works boards so you get the warning without looking down the line
   function updateHudWarning() {
     let dist = Infinity;
     let kind = '';
 
-    if (state.mode === 'playing') {
+    if (state.mode === 'playing' && state.variant !== 'traffic') {
       for (let i = 0; i < possessions.length; i++) {
         const p = possessions[i];
 
@@ -756,7 +735,6 @@
         state.incidents += 1;
         state.score = Math.max(0, state.score - 50);
         toast('SPAD — signal passed at danger', 'bad');
-        tone(180, 0.3, 'sawtooth', 0.06, 0);
       }
       // leaving a station's block always clears it, so a missed stop can't stall the run
       if (s.type === 'starter' && !stations[s.station].served) {
@@ -821,12 +799,12 @@
     state.incidents += 1;
     state.score = Math.max(0, state.score - 200);
     train.v = 0;
-    train.throttle = 0;
-    train.brake = 1;
+    train.powerNotch = 0;
+    train.brakeNotch = NOTCHES;
+    train.brakePipe = 1;
     ai.v = 0;
     state.endReason = 'collision';
     toast('COLLISION with the train ahead', 'bad');
-    tone(90, 0.7, 'sawtooth', 0.09, 0);
     finishRun();
     return true;
   }
@@ -888,20 +866,10 @@
     train.doorsOpen = false;
 
     const isTerminus = st.index === stations.length - 1;
-
     if (isTerminus) {
-      doorWarning();
-      announce('This train terminates here. Please take all your belongings with you.');
       toast('Terminates here — take your belongings', 'info');
     } else {
-      mindTheGap();
-    }
-
-    // the guard doesn't whistle every time, and never at the terminus
-    if (!isTerminus && Math.random() < 0.55) {
-      setTimeout(() => {
-        if (state.mode === 'playing') whistle();
-      }, 1000);
+      toast('Mind the gap', 'info');
     }
   }
 
@@ -925,8 +893,6 @@
     st.timer = 1.0;
     st.arrivedAt = state.time;
     train.doorsOpen = true;
-    chime();
-    announce('This is ' + st.name + '. ' + callingPattern(st));
     alight(st);
 
     // timetable check on arrival
@@ -937,7 +903,6 @@
       state.lateTotal += late;
       st.points.time = -pen;
       toast('Late by ' + Math.round(late) + 's  −' + pen, 'bad');
-      tone(220, 0.22, 'square', 0.05, 0);
     } else {
       state.score += 15;
       st.points.time = 15;
@@ -950,7 +915,6 @@
     if (!st) return;
 
     const marker = st.pos + STOP_OFFSET;
-    const inZone = Math.abs(train.pos - marker) <= STOP_TOLERANCE;
 
     // the driver opens the doors from the on-screen prompt (or E)
     if (st.phase === 'idle') return;
@@ -1014,6 +978,7 @@
   function update(dt) {
     state.time += dt;
     state.cycleT += dt * 0.005;
+    if (state.variant === 'night') state.cycleT = 0.03;
 
     if (state.toastT > 0) {
       state.toastT -= dt;
@@ -1028,25 +993,6 @@
 
     updateStationButton();
     updateHudWarning();
-
-    // soft tick while a works warning is live
-    if (warnKind) {
-      tickT -= dt;
-      if (tickT <= 0) {
-        tickT = warnKind === 'speed' ? 0.4 : 0.62;
-        tick(warnKind === 'speed');
-      }
-    } else {
-      tickT = 0;
-    }
-
-    // ambient birdsong
-    state.birdTimer -= dt;
-    if (state.birdTimer <= 0) {
-      state.birdTimer = 1.6 + Math.random() * 3.6;
-      const p = paletteAt(state.cycleT);
-      if (p.night < 0.55 && state.mode === 'playing') birdCall();
-    }
 
     // birds drift
     for (const b of birds) {
@@ -1071,34 +1017,57 @@
 
     if (state.mode !== 'playing') return;
 
-    // lever easing
-    const tTarget = input.throttle ? 1 : 0;
-    const bTarget = (input.brake || input.emergency) ? 1 : 0;
-    train.throttle += (tTarget - train.throttle) * Math.min(1, dt * 2.4);
-    train.brake += (bTarget - train.brake) * Math.min(1, dt * 3.2);
+    if (state.variant === 'traffic') {
+      updateTraffic(dt);
+      syncHud();
+      return;
+    }
 
-    // doors slide rather than snap
+    /* --- handle movement --- */
+
+    if (input.emergency) {
+      train.powerNotch = 0;
+      train.brakeNotch = NOTCHES;
+    } else if (input.coast) {
+      train.powerNotch = Math.max(0, train.powerNotch - dt * 6);
+      train.brakeNotch = Math.max(0, train.brakeNotch - dt * 2);
+    } else {
+      if (input.powerUp) {
+        train.powerNotch = Math.min(NOTCHES, train.powerNotch + dt * 8);
+        train.brakeNotch = Math.max(0, train.brakeNotch - dt * 8);
+      }
+      if (input.brakeUp) {
+        train.brakeNotch = Math.min(NOTCHES, train.brakeNotch + dt * 6);
+        train.powerNotch = Math.max(0, train.powerNotch - dt * 10);
+      }
+    }
+
+    /* --- air brake pipe lags behind the handle --- */
+
+    const demand = train.brakeNotch / NOTCHES;
+    const pipeRate = demand > train.brakePipe ? PIPE_APPLY : PIPE_RELEASE;
+    train.brakePipe += clamp(demand - train.brakePipe, -pipeRate * dt, pipeRate * dt);
+
+    /* --- doors slide rather than snap --- */
+
     const doorTarget = train.doorsOpen ? 1 : 0;
     const doorRate = 1 / 0.9;
     train.doorPos += clamp(doorTarget - train.doorPos, -doorRate * dt, doorRate * dt);
 
-    // physics
-    const drag = 0.0009 * train.v * train.v + 0.06;
-    const a = train.throttle * effAccel - train.brake * effBrake - drag;
-    train.v = clamp(train.v + a * dt, 0, VMAX);
+    /* --- physics: TE - resistance - brake, over the train's mass --- */
+
+    const te = tractiveEffort(train.v) * (train.powerNotch / NOTCHES);
+    const res = resistance(train.v);
+    const brakeForce = MASS * effBrake * train.brakePipe;
+    const gradeForce = MASS * GRAVITY * gradientAt(train.pos);
+    const accel = (te - res - brakeForce - gradeForce) / MASS;
+
+    train.v = clamp(train.v + accel * dt, 0, VMAX);
     train.pos += train.v * dt;
 
-    // rail joints
-    if (train.v > 0.6) {
-      state.clackTimer -= dt;
-      if (state.clackTimer <= 0) {
-        state.clackTimer = 25 / train.v;
-        clack(0.035 + Math.min(0.05, train.v * 0.002));
-      }
-    }
+    /* --- engineering works --- */
 
-    // engineering works
-    let limit = VMAX;
+    let limit = LINE_SPEED;
     let inWorks = null;
     for (let i = 0; i < possessions.length; i++) {
       const p = possessions[i];
@@ -1106,13 +1075,12 @@
     }
     state.limit = limit;
 
-    if (inWorks && train.v > inWorks.limit + 0.5) {
+    if (train.v > limit + 0.5) {
       state.overspeeding = true;
       state.overspeedT += dt;
       if (!state.overspeedWarned) {
         state.overspeedWarned = true;
-        toast('Overspeed in the works', 'bad');
-        tone(200, 0.2, 'square', 0.05, 0);
+        toast(inWorks ? 'Overspeed in the works' : 'Overspeed — line speed exceeded', 'bad');
       }
       if (state.overspeedT >= 1) {
         state.overspeedT -= 1;
@@ -1134,7 +1102,6 @@
         if (p.holdT >= p.hold) {
           p.released = true;
           toast('Works signal cleared', 'good');
-          tone(660, 0.12, 'triangle', 0.05, 0);
         }
       }
     }
@@ -1146,7 +1113,6 @@
       if (train.pos > p.crewSigPos - 80 && train.v <= p.limit + 0.2) {
         p.crewCleared = true;
         toast('Works crew cleared', 'good');
-        tone(740, 0.12, 'triangle', 0.05, 0);
       }
     }
 
@@ -1166,6 +1132,32 @@
   }
 
   function syncHud() {
+    if (state.variant === 'traffic' && traffic.trains.length) {
+      const t = traffic.trains[traffic.focus];
+      el.speed.textContent = String(Math.round(t.v * 3.6));
+      el.aboard.textContent = '—';
+      el.score.textContent = '—';
+
+      const tsig = nextSignalFor(t.pos);
+      if (tsig) {
+        el.signalLamp.className = 'lamp ' + tsig.state;
+        el.signalText.textContent = tsig.state.toUpperCase();
+      } else {
+        el.signalLamp.className = 'lamp';
+        el.signalText.textContent = '—';
+      }
+
+      const tst = stations[t.targetIdx];
+      el.nextStop.textContent = tst
+        ? tst.name + '  ' + Math.max(0, Math.round(tst.pos + STOP_OFFSET - t.pos)) + ' m'
+        : 'Line clear';
+      el.schedule.textContent = '—';
+      el.schedule.className = 'small';
+      el.limit.textContent = String(Math.round(LINE_SPEED * 3.6));
+      el.limit.className = '';
+      return;
+    }
+
     el.speed.textContent = String(Math.round(train.v * 3.6));
     el.aboard.textContent = String(totalAboard());
     el.score.textContent = String(state.score);
@@ -1226,13 +1218,22 @@
     el.overlay.hidden = name === null;
   }
 
-  function startRun() {
+  function startRun(variant) {
+    state.variant = variant || state.variant || 'day';
     resetRun();
+
+    if (state.variant === 'traffic') {
+      initTraffic();
+      for (let i = 0; i < possessions.length; i++) {
+        possessions[i].released = true;
+        possessions[i].crewCleared = true;
+      }
+    }
+
     state.mode = 'playing';
     showScreen(null);
     syncHud();
-    horn();
-    toast('Right away — train ahead', 'good');
+    toast(state.variant === 'traffic' ? 'Traffic running' : 'Right away — train ahead', 'good');
   }
 
   function fmtSigned(n) {
@@ -1285,8 +1286,8 @@
 
   function finishRun() {
     state.mode = 'complete';
-    train.throttle = 0;
-    train.brake = 1;
+    train.powerNotch = 0;
+    train.brakeNotch = NOTCHES;
     const isBest = state.score > state.best;
     if (isBest) {
       state.best = state.score;
@@ -1332,12 +1333,25 @@
 
   /* ---------------- input ---------------- */
 
-  const input = { throttle: false, brake: false, emergency: false };
+  const input = { powerUp: false, brakeUp: false, emergency: false, coast: false };
 
   window.addEventListener('keydown', (e) => {
     const k = e.key;
-    if (k === 'w' || k === 'W' || k === 'ArrowUp') { e.preventDefault(); input.throttle = true; }
-    else if (k === 's' || k === 'S' || k === 'ArrowDown') { e.preventDefault(); input.brake = true; }
+    if (k === 'w' || k === 'W' || k === 'ArrowUp') { e.preventDefault(); input.powerUp = true; }
+    else if (k === 's' || k === 'S' || k === 'ArrowDown') { e.preventDefault(); input.brakeUp = true; }
+    else if (k === 'x' || k === 'X') { e.preventDefault(); input.coast = true; }
+    else if (k === 'ArrowLeft' || k === 'a' || k === 'A') {
+      if (state.variant === 'traffic' && traffic.trains.length) {
+        e.preventDefault();
+        traffic.focus = (traffic.focus + traffic.trains.length - 1) % traffic.trains.length;
+      }
+    }
+    else if (k === 'ArrowRight' || k === 'd' || k === 'D') {
+      if (state.variant === 'traffic' && traffic.trains.length) {
+        e.preventDefault();
+        traffic.focus = (traffic.focus + 1) % traffic.trains.length;
+      }
+    }
     else if (k === ' ') { e.preventDefault(); input.emergency = true; }
     else if (k === 'e' || k === 'E') { e.preventDefault(); toggleDoors(); }
     else if (k === 'Tab') { e.preventDefault(); toggleBoard(); }
@@ -1351,15 +1365,17 @@
 
   window.addEventListener('keyup', (e) => {
     const k = e.key;
-    if (k === 'w' || k === 'W' || k === 'ArrowUp') input.throttle = false;
-    else if (k === 's' || k === 'S' || k === 'ArrowDown') input.brake = false;
+    if (k === 'w' || k === 'W' || k === 'ArrowUp') input.powerUp = false;
+    else if (k === 's' || k === 'S' || k === 'ArrowDown') input.brakeUp = false;
+    else if (k === 'x' || k === 'X') input.coast = false;
     else if (k === ' ') input.emergency = false;
   });
 
   window.addEventListener('blur', () => {
-    input.throttle = false;
-    input.brake = false;
+    input.powerUp = false;
+    input.brakeUp = false;
     input.emergency = false;
+    input.coast = false;
   });
 
   document.querySelectorAll('[data-hold]').forEach((btn) => {
@@ -1368,7 +1384,6 @@
       e.preventDefault();
       input[key] = true;
       btn.classList.add('active');
-      ensureAudio();
     };
     const off = () => { input[key] = false; btn.classList.remove('active'); };
     btn.addEventListener('pointerdown', on);
@@ -1386,6 +1401,10 @@
     });
   });
 
+  document.querySelectorAll('[data-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => startRun(btn.dataset.mode));
+  });
+
   el.boardBtn.addEventListener('click', () => toggleBoard());
   el.boardClose.addEventListener('click', () => toggleBoard(false));
   el.stationBtn.addEventListener('click', () => toggleDoors());
@@ -1395,18 +1414,13 @@
     if (btn) buyUpgrade(btn.dataset.up);
   });
 
-  el.mute.addEventListener('click', () => {
-    muted = !muted;
-    localStorage.setItem('railrush.muted', muted ? '1' : '0');
-    syncMuteIcon();
-    if (!muted) { ensureAudio(); tone(660, 0.08, 'triangle', 0.04, 0); }
-  });
-
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && state.mode === 'playing') togglePause();
   });
 
   /* ---------------- drawing ---------------- */
+
+  let curNight = 0;
 
   const LIVERY_PLAYER = { top: '#f0524a', mid: '#c93a34', bot: '#8f2420', nose: '#a82c27', carTop: '#e8eef8', carMid: '#c3cddb', carBot: '#8f9aab' };
   const LIVERY_AI = { top: '#4aa8f0', mid: '#2f7fc4', bot: '#1f5a8f', nose: '#2a6fa8', carTop: '#dfe9f5', carMid: '#b6c6d8', carBot: '#7f8fa3' };
@@ -1416,7 +1430,7 @@
     g.addColorStop(0, p.skyTop);
     g.addColorStop(1, p.skyBot);
     ctx.fillStyle = g;
-    ctx.fillRect(0, 0, W, RAIL_Y);
+    ctx.fillRect(0, 0, W, H);
 
     const day = 1 - p.night;
     if (day > 0.05) {
@@ -1446,12 +1460,12 @@
   function drawHills(p, offset, baseY, amp, freq, color) {
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.moveTo(0, RAIL_Y);
+    ctx.moveTo(0, RAIL_Y + 320);
     for (let x = 0; x <= W; x += 10) {
       const y = baseY - Math.sin((x + offset) * freq) * amp - Math.sin((x + offset) * freq * 2.3) * amp * 0.4;
       ctx.lineTo(x, y);
     }
-    ctx.lineTo(W, RAIL_Y);
+    ctx.lineTo(W, RAIL_Y + 320);
     ctx.closePath();
     ctx.fill();
   }
@@ -1473,9 +1487,9 @@
 
   function drawGround(p) {
     ctx.fillStyle = p.ballast;
-    ctx.fillRect(0, RAIL_Y + 6, W, 26);
+    ctx.fillRect(-400, RAIL_Y + 6, W + 800, 26);
     ctx.fillStyle = p.ground;
-    ctx.fillRect(0, RAIL_Y + 32, W, H - RAIL_Y - 32);
+    ctx.fillRect(-400, RAIL_Y + 32, W + 800, H + 400);
   }
 
   function drawTrack(p) {
@@ -1486,7 +1500,7 @@
     const first = Math.floor(camLeft / gap) * gap;
     ctx.fillStyle = p.sleeper;
     for (let m = first; m < camRight; m += gap) {
-      ctx.fillRect(worldToScreen(m), RAIL_Y + 4, 5, 9);
+      ctx.fillRect(worldToScreen(m), RAIL_Y + 4, 4, 9);
     }
 
     const rg = ctx.createLinearGradient(0, RAIL_Y - 2, 0, RAIL_Y + 6);
@@ -1582,6 +1596,23 @@
     ctx.fillStyle = '#ffb020';
     ctx.fillRect(mx - 7, topY - 30, 14, 6);
 
+    if (curNight > 0.35) {
+      for (let i = 0; i < 3; i++) {
+        const lx = worldToScreen(st.pos + 20 + i * 40);
+        if (lx < -20 || lx > W + 20) continue;
+        ctx.fillStyle = '#2a3444';
+        ctx.fillRect(lx - 1, topY - 40, 2, 40);
+        ctx.save();
+        ctx.shadowColor = 'rgba(255,220,150,0.9)';
+        ctx.shadowBlur = 18;
+        ctx.fillStyle = '#ffe9a8';
+        ctx.beginPath();
+        ctx.arc(lx, topY - 42, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
     const shown = Math.min(st.waiting, 14);
     for (let i = 0; i < shown; i++) {
       const px = worldToScreen(st.pos + 14 + i * 7.5);
@@ -1658,19 +1689,19 @@
     ctx.fillStyle = '#12181f';
     for (const cx of [x1, x2]) {
       ctx.beginPath();
-      ctx.arc(cx, RAIL_Y - 7, 7, 0, Math.PI * 2);
+      ctx.arc(cx, RAIL_Y - 6, 6, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#3a4453';
       ctx.beginPath();
-      ctx.arc(cx, RAIL_Y - 7, 2.4, 0, Math.PI * 2);
+      ctx.arc(cx, RAIL_Y - 6, 2, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#12181f';
     }
   }
 
   function drawLoco(x, w, lv) {
-    const top = RAIL_Y - 58;
-    const h = 46;
+    const top = RAIL_Y - 56;
+    const h = 44;
 
     drawWheels(x + w * 0.28, x + w * 0.72);
 
@@ -1679,64 +1710,68 @@
     body.addColorStop(0.5, lv.mid);
     body.addColorStop(1, lv.bot);
     ctx.fillStyle = body;
-    roundRect(x, top, w, h, 6);
+    roundRect(x, top, w, h, 5);
     ctx.fill();
 
     ctx.fillStyle = lv.nose;
     ctx.beginPath();
-    ctx.moveTo(x + w - 10, top);
-    ctx.lineTo(x + w, top + 10);
+    ctx.moveTo(x + w - 8, top);
+    ctx.lineTo(x + w, top + 8);
     ctx.lineTo(x + w, top + h);
-    ctx.lineTo(x + w - 10, top + h);
+    ctx.lineTo(x + w - 8, top + h);
     ctx.closePath();
     ctx.fill();
 
+    // cab window
     ctx.fillStyle = '#0f1a2b';
-    roundRect(x + w - 30, top + 7, 20, 16, 3);
+    roundRect(x + w * 0.62, top + 7, w * 0.28, 15, 3);
     ctx.fill();
     ctx.fillStyle = 'rgba(150,205,255,0.5)';
-    roundRect(x + w - 28, top + 9, 16, 12, 2);
+    roundRect(x + w * 0.64, top + 9, w * 0.24, 11, 2);
     ctx.fill();
 
+    // side windows
     ctx.fillStyle = '#0f1a2b';
-    roundRect(x + 8, top + 9, 14, 12, 2);
+    roundRect(x + w * 0.10, top + 9, w * 0.18, 11, 2);
     ctx.fill();
-    roundRect(x + 26, top + 9, 14, 12, 2);
+    roundRect(x + w * 0.34, top + 9, w * 0.18, 11, 2);
     ctx.fill();
 
     ctx.fillStyle = '#ffb020';
-    ctx.fillRect(x, top + h - 14, w, 4);
+    ctx.fillRect(x, top + h - 13, w, 4);
 
+    // chimney
     ctx.fillStyle = '#2a3444';
-    ctx.fillRect(x + w - 44, top - 9, 9, 10);
+    ctx.fillRect(x + w * 0.22, top - 8, 8, 9);
     ctx.fillStyle = '#3d4a5e';
-    ctx.fillRect(x + w - 46, top - 12, 13, 4);
+    ctx.fillRect(x + w * 0.22 - 2, top - 11, 12, 4);
 
+    // headlight
     ctx.save();
     ctx.shadowColor = 'rgba(255,236,170,0.95)';
     ctx.shadowBlur = 18;
     ctx.fillStyle = '#fff4c9';
     ctx.beginPath();
-    ctx.arc(x + w - 4, top + 26, 4, 0, Math.PI * 2);
+    ctx.arc(x + w - 4, top + 25, 4, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
     const beam = ctx.createLinearGradient(x + w, 0, x + w + 150, 0);
-    beam.addColorStop(0, 'rgba(255,236,170,0.16)');
+    beam.addColorStop(0, 'rgba(255,236,170,' + (0.10 + curNight * 0.30).toFixed(3) + ')');
     beam.addColorStop(1, 'rgba(255,236,170,0)');
     ctx.fillStyle = beam;
     ctx.beginPath();
-    ctx.moveTo(x + w, top + 20);
+    ctx.moveTo(x + w, top + 19);
     ctx.lineTo(x + w + 150, top - 10);
-    ctx.lineTo(x + w + 150, top + 60);
-    ctx.lineTo(x + w, top + 34);
+    ctx.lineTo(x + w + 150, top + 58);
+    ctx.lineTo(x + w, top + 33);
     ctx.closePath();
     ctx.fill();
   }
 
   function drawCar(x, w, doorPos, lv) {
-    const top = RAIL_Y - 54;
-    const h = 42;
+    const top = RAIL_Y - 52;
+    const h = 40;
 
     drawWheels(x + w * 0.22, x + w * 0.78);
 
@@ -1745,20 +1780,20 @@
     body.addColorStop(0.45, lv.carMid);
     body.addColorStop(1, lv.carBot);
     ctx.fillStyle = body;
-    roundRect(x, top, w, h, 5);
+    roundRect(x, top, w, h, 4);
     ctx.fill();
 
     ctx.fillStyle = '#0f1a2b';
-    const winW = 12;
+    const winW = w * 0.16;
     for (let i = 0; i < 4; i++) {
-      const wx = x + 8 + i * (winW + 5);
-      if (wx + winW > x + w - 8) break;
-      roundRect(wx, top + 8, winW, 13, 2);
+      const wx = x + w * 0.06 + i * (winW + w * 0.05);
+      if (wx + winW > x + w * 0.72) break;
+      roundRect(wx, top + 8, winW, 12, 2);
       ctx.fill();
     }
 
-    const doorW = 14;
-    const dx = x + w - doorW - 8;
+    const doorW = w * 0.2;
+    const dx = x + w - doorW - w * 0.06;
     const doorTop = top + 4;
     const doorH = h - 10;
 
@@ -1777,7 +1812,7 @@
     }
 
     ctx.fillStyle = '#ffb020';
-    ctx.fillRect(x, top + h - 12, w, 3);
+    ctx.fillRect(x, top + h - 11, w, 3);
   }
 
   function drawTrainAt(frontX, lv, doorPos) {
@@ -1818,36 +1853,61 @@
     }
   }
 
+  // cab desk: notched power and brake handles plus the brake pipe
   function drawGauges() {
-    const x = 24;
-    const y = H - 62;
+    const x = 22;
+    const y = H - 106;
 
-    ctx.fillStyle = 'rgba(6,10,18,0.55)';
-    roundRect(x - 8, y - 10, 148, 56, 8);
+    ctx.fillStyle = 'rgba(6,10,18,0.62)';
+    roundRect(x - 8, y - 12, 176, 96, 8);
     ctx.fill();
 
     ctx.font = 'bold 9px ui-sans-serif, system-ui, sans-serif';
+
+    // power notches
     ctx.fillStyle = 'rgba(200,215,235,0.75)';
-    ctx.fillText('THROTTLE', x, y + 2);
+    ctx.fillText('POWER', x, y + 2);
+    for (let i = 0; i < NOTCHES; i++) {
+      const on = train.powerNotch > i + 0.05;
+      ctx.fillStyle = on ? '#35d07f' : 'rgba(255,255,255,0.10)';
+      roundRect(x + 48 + i * 13, y - 7, 10, 9, 2);
+      ctx.fill();
+    }
+
+    // brake notches
+    ctx.fillStyle = 'rgba(200,215,235,0.75)';
+    ctx.fillText('BRAKE', x, y + 24);
+    for (let i = 0; i < NOTCHES; i++) {
+      const on = train.brakeNotch > i + 0.05;
+      ctx.fillStyle = on ? '#ff4d4d' : 'rgba(255,255,255,0.10)';
+      roundRect(x + 48 + i * 13, y + 15, 10, 9, 2);
+      ctx.fill();
+    }
+
+    // brake pipe pressure
+    ctx.fillStyle = 'rgba(200,215,235,0.75)';
+    ctx.fillText('PIPE', x, y + 46);
     ctx.fillStyle = 'rgba(255,255,255,0.12)';
-    roundRect(x, y + 6, 120, 7, 3.5);
+    roundRect(x + 48, y + 38, 102, 7, 3.5);
     ctx.fill();
-    ctx.fillStyle = '#35d07f';
-    roundRect(x, y + 6, Math.max(1, 120 * train.throttle), 7, 3.5);
+    ctx.fillStyle = '#ffb020';
+    roundRect(x + 48, y + 38, Math.max(1, 102 * train.brakePipe), 7, 3.5);
     ctx.fill();
 
+    // gradient
+    const g = gradientAt(train.pos) * 1000;
+    let gradTxt;
+    if (Math.abs(g) < 1.5) gradTxt = 'LEVEL';
+    else gradTxt = (g > 0 ? '↑ 1 in ' : '↓ 1 in ') + Math.round(1000 / Math.abs(g));
+
     ctx.fillStyle = 'rgba(200,215,235,0.75)';
-    ctx.fillText('BRAKE', x, y + 26);
-    ctx.fillStyle = 'rgba(255,255,255,0.12)';
-    roundRect(x, y + 30, 120, 7, 3.5);
-    ctx.fill();
-    ctx.fillStyle = '#ff4d4d';
-    roundRect(x, y + 30, Math.max(1, 120 * train.brake), 7, 3.5);
-    ctx.fill();
+    ctx.fillText('GRAD', x, y + 68);
+    ctx.fillStyle = g < -1.5 ? '#ff9b9b' : g > 1.5 ? '#7ee2a8' : 'rgba(200,215,235,0.55)';
+    ctx.fillText(gradTxt, x + 48, y + 68);
   }
 
   function drawProgress() {
-    const x0 = 200;
+    const x0 = 210;
     const x1 = W - 40;
     const y = H - 26;
     const last = stations[stations.length - 1];
@@ -1885,12 +1945,27 @@
 
   function draw() {
     const p = paletteAt(state.cycleT);
-    const camOffset = train.pos * PPM;
+    curNight = p.night;
+
+    state.camPos = (state.variant === 'traffic' && traffic.trains.length)
+      ? traffic.trains[traffic.focus].pos
+      : train.pos;
+
+    const camOffset = state.camPos * PPM;
 
     drawSky(p);
     drawHills(p, camOffset * 0.12, RAIL_Y - 70, 26, 0.0042, p.hillFar);
     drawHills(p, camOffset * 0.24, RAIL_Y - 34, 18, 0.0068, p.hillNear);
     drawTrees(p, camOffset * 0.45);
+    drawBirds(p);
+
+    // the world tilts with the gradient, pivoting on the train's wheels
+    const tilt = -Math.atan(gradientAt(train.pos) * 4);
+    ctx.save();
+    ctx.translate(FRONT_X, RAIL_Y);
+    ctx.rotate(tilt);
+    ctx.translate(-FRONT_X, -RAIL_Y);
+
     drawGround(p);
     drawTrack(p);
     drawPossessions();
@@ -1898,11 +1973,19 @@
     for (const st of stations) drawStation(st);
     for (const s of signals) drawSignal(s);
 
-    if (ai.active) drawTrainAt(worldToScreen(ai.pos), LIVERY_AI, ai.doorPos);
-    drawTrainAt(FRONT_X, LIVERY_PLAYER, train.doorPos);
+    if (state.variant === 'traffic') {
+      for (let i = 0; i < traffic.trains.length; i++) {
+        const t = traffic.trains[i];
+        drawTrainAt(worldToScreen(t.pos), t.livery, t.doorPos);
+      }
+    } else {
+      if (ai.active) drawTrainAt(worldToScreen(ai.pos), LIVERY_AI, ai.doorPos);
+      drawTrainAt(FRONT_X, LIVERY_PLAYER, train.doorPos);
+    }
 
     drawFigures();
-    drawBirds(p);
+
+    ctx.restore();
 
     if (p.night > 0.02) {
       ctx.fillStyle = 'rgba(6,12,26,' + (p.night * 0.22).toFixed(3) + ')';
@@ -1915,8 +1998,55 @@
     ctx.fillStyle = v;
     ctx.fillRect(0, 0, W, H);
 
-    drawGauges();
+    if (state.variant === 'traffic') {
+      drawTrafficPanel();
+    } else {
+      drawGauges();
+    }
     drawProgress();
+  }
+
+  function drawTrafficPanel() {
+    const x = 18;
+    const y = 18;
+    const w = 218;
+    const rowH = 20;
+    const h = 26 + traffic.trains.length * rowH;
+
+    ctx.fillStyle = 'rgba(6,10,18,0.74)';
+    roundRect(x, y, w, h, 10);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
+    ctx.lineWidth = 1;
+    roundRect(x, y, w, h, 10);
+    ctx.stroke();
+
+    ctx.font = 'bold 9px ui-sans-serif, system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,176,32,0.9)';
+    ctx.fillText('TRAFFIC', x + 12, y + 17);
+
+    for (let i = 0; i < traffic.trains.length; i++) {
+      const t = traffic.trains[i];
+      const ry = y + 26 + i * rowH;
+      const focused = i === traffic.focus;
+
+      if (focused) {
+        ctx.fillStyle = 'rgba(255,176,32,0.14)';
+        roundRect(x + 6, ry - 10, w - 12, rowH - 4, 5);
+        ctx.fill();
+      }
+
+      ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = focused ? '#ffd894' : '#cfe0f5';
+      ctx.fillText(t.name, x + 12, ry + 2);
+
+      ctx.fillStyle = 'rgba(200,215,235,0.7)';
+      ctx.fillText(String(Math.round(t.v * 3.6)).padStart(3, ' ') + ' km/h', x + 72, ry + 2);
+
+      const st = stations[t.targetIdx];
+      ctx.fillStyle = 'rgba(200,215,235,0.5)';
+      ctx.fillText(st ? st.name.slice(0, 9) : 'clear', x + 142, ry + 2);
+    }
   }
 
   /* ---------------- loop ---------------- */
@@ -1936,7 +2066,6 @@
   applyUpgrades();
   renderUpgrades();
   resetRun();
-  syncMuteIcon();
   syncHud();
   showScreen('menu');
   resize();
